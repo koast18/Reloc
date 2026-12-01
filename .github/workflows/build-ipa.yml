@@ -1,0 +1,145 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional build suffix baked into the artifact name"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SCHEME: Reloc
+  PROJECT: Reloc.xcodeproj
+  APP_NAME: Reloc
+  MFi_DIR: Reloc/Resources/MFi
+
+jobs:
+  build:
+    name: Build Reloc.app -> Relay.ipa
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          if ! command -v xcbeautify >/dev/null 2>&1; then
+            brew install xcbeautify
+          fi
+
+      # Optional: inject MFi-v3 credentials from repository secrets so the IPA
+      # can actually perform iAP2 authentication at runtime. Without them the app
+      # builds and installs, but MFi auth / location injection stays disabled.
+      #   RELOC_MFI_CERT_P7B_B64  -> base64 of certificate.p7b
+      #   RELOC_MFI_IDENTITY_PK8_B64 -> base64 of identity.pk8
+      - name: Inject MFi credentials (optional)
+        env:
+          MFI_CERT_B64: ${{ secrets.RELOC_MFI_CERT_P7B_B64 }}
+          MFI_KEY_B64: ${{ secrets.RELOC_MFI_IDENTITY_PK8_B64 }}
+        run: |
+          mkdir -p "$MFi_DIR"
+          if [ -n "${MFI_CERT_B64:-}" ]; then
+            printf '%s' "$MFI_CERT_B64" | base64 --decode > "$MFi_DIR/certificate.p7b"
+            echo "certificate.p7b: $(wc -c < "$MFi_DIR/certificate.p7b") bytes"
+          else
+            echo "::warning::RELOC_MFI_CERT_P7B_B64 not set - building without MFi certificate"
+          fi
+          if [ -n "${MFI_KEY_B64:-}" ]; then
+            printf '%s' "$MFI_KEY_B64" | base64 --decode > "$MFi_DIR/identity.pk8"
+            echo "identity.pk8: $(wc -c < "$MFi_DIR/identity.pk8") bytes"
+          else
+            echo "::warning::RELOC_MFI_IDENTITY_PK8_B64 not set - building without MFi identity"
+          fi
+          touch "$MFi_DIR/.gitkeep"
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Build (Release, unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            ENABLE_BITCODE=NO \
+            | tee build/xcodebuild.log \
+            | xcbeautify --renderer github-actions \
+            || (grep -n -i -E "error:|failed" build/xcodebuild.log | tail -50; exit 1)
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/DerivedData/Build/Products/Release-iphoneos/$APP_NAME.app"
+          test -d "$APP" || { echo "::error::$APP not found"; ls -R build/DerivedData/Build/Products; exit 1; }
+          rm -rf build/Payload build/out
+          mkdir -p build/Payload build/out
+          cp -R "$APP" build/Payload/
+          (cd build && zip -qr "out/$APP_NAME-unsigned.ipa" Payload)
+          ls -lh "build/out/$APP_NAME-unsigned.ipa"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" > build/out/version.txt || echo "unknown" > build/out/version.txt
+          cat build/out/version.txt
+
+      - name: Verify IPA
+        run: |
+          set -euo pipefail
+          IPA="build/out/$APP_NAME-unsigned.ipa"
+          unzip -l "$IPA" | head -20
+          unzip -l "$IPA" | grep -q "Payload/$APP_NAME.app/$APP_NAME" || { echo "::error::missing main binary"; exit 1; }
+          # codesign state: expected to be unsigned
+          rm -rf build/verify && mkdir -p build/verify
+          unzip -q "$IPA" -d build/verify
+          codesign -dv "build/verify/Payload/$APP_NAME.app" || echo "unsigned (expected)"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-unsigned-ipa
+          path: build/out/*.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach to release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "Reloc $TAG" --notes "Unsigned build from $(git rev-parse --short HEAD). Sign locally before installing."
+          gh release upload "$TAG" "build/out/$APP_NAME-unsigned.ipa" --clobber
