@@ -81,6 +81,7 @@ jobs:
       - name: Build (Release, unsigned)
         run: |
           set -o pipefail
+          mkdir -p build
           xcodebuild build \
             -project "$PROJECT" \
             -scheme "$SCHEME" \
